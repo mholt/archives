@@ -208,7 +208,12 @@ func (ca CompressedArchive) Match(ctx context.Context, filename string, stream i
 	var conglomerate MatchResult
 
 	if ca.Compression != nil {
-		matchResult, err := ca.Compression.Match(ctx, filename, stream)
+		var peeked bytes.Buffer
+		probe := stream
+		if stream != nil {
+			probe = io.TeeReader(stream, &peeked)
+		}
+		matchResult, err := ca.Compression.Match(ctx, filename, probe)
 		if err != nil {
 			return MatchResult{}, err
 		}
@@ -216,28 +221,34 @@ func (ca CompressedArchive) Match(ctx context.Context, filename string, stream i
 			return matchResult, nil
 		}
 
-		// wrap the reader with the decompressor so we can
-		// attempt to match the archive by reading the stream
-		rc, err := ca.Compression.OpenReader(stream)
-		if err != nil {
-			return matchResult, err
+		if stream != nil {
+			// The decompressor needs the bytes consumed by the format probe.
+			rc, err := ca.Compression.OpenReader(io.MultiReader(&peeked, stream))
+			if err != nil {
+				return matchResult, err
+			}
+			defer rc.Close()
+			stream = rc
 		}
-		defer rc.Close()
-		stream = rc
 
 		conglomerate = matchResult
 	}
 
-	if ca.Archival != nil {
-		matchResult, err := ca.Archival.Match(ctx, filename, stream)
+	var inner Format = ca.Archival
+	if inner == nil {
+		inner = ca.Extraction
+	}
+	if inner != nil {
+		matchResult, err := inner.Match(ctx, filename, stream)
 		if err != nil {
 			return MatchResult{}, err
 		}
-		if !matchResult.Matched() {
+		if ca.Compression == nil {
 			return matchResult, nil
 		}
-		conglomerate.ByName = conglomerate.ByName || matchResult.ByName
-		conglomerate.ByStream = conglomerate.ByStream || matchResult.ByStream
+		// Each match flag describes the complete compressed archive.
+		conglomerate.ByName = conglomerate.ByName && matchResult.ByName
+		conglomerate.ByStream = conglomerate.ByStream && matchResult.ByStream
 	}
 
 	return conglomerate, nil
