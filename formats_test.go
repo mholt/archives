@@ -1,7 +1,9 @@
 package archives
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -185,6 +187,97 @@ func TestIdentifyFindFormatByFileName(t *testing.T) {
 				if format.Extension() != tt.expected {
 					t.Errorf("unexpected extension: %v, expected: %v", format.Extension(), tt.expected)
 				}
+			}
+		})
+	}
+}
+
+func TestCompressedArchiveMatchByFileName(t *testing.T) {
+	ctx := context.Background()
+	format, _, err := Identify(ctx, "notes.tar.gz", nil)
+	checkErr(t, err, "identifying compressed archive")
+	if _, ok := format.(CompressedArchive); !ok {
+		t.Fatalf("expected a compressed archive, got %T", format)
+	}
+
+	tests := []struct {
+		filename string
+		matches  bool
+	}{
+		{"notes.tar.gz", true},
+		{"notes.TAR.GZ", true},
+		{"notes.gz", false},
+		{"notes.tar", false},
+	}
+	for _, variant := range []struct {
+		name   string
+		format Format
+	}{
+		{"identified", format},
+		{"extraction-only", CompressedArchive{Extraction: Tar{}, Compression: Gz{}}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.filename, func(t *testing.T) {
+					got, err := variant.format.Match(ctx, tt.filename, nil)
+					checkErr(t, err, "matching compressed archive")
+					want := MatchResult{ByName: tt.matches}
+					if got != want {
+						t.Errorf("Match(%q, nil) = %+v, want %+v", tt.filename, got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCompressedArchiveMatchByStream(t *testing.T) {
+	ctx := context.Background()
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	const contents = "example text"
+	checkErr(t, tarWriter.WriteHeader(&tar.Header{
+		Name: "notes.txt", Mode: 0644, Size: int64(len(contents)),
+	}), "writing tar header")
+	_, err := io.WriteString(tarWriter, contents)
+	checkErr(t, err, "writing tar contents")
+	checkErr(t, tarWriter.Close(), "closing tar writer")
+	checkErr(t, gzipWriter.Close(), "closing gzip writer")
+
+	var plainGzip bytes.Buffer
+	gzipWriter = gzip.NewWriter(&plainGzip)
+	_, err = io.WriteString(gzipWriter, contents)
+	checkErr(t, err, "writing unarchived text")
+	checkErr(t, gzipWriter.Close(), "closing gzip writer")
+
+	format, _, err := Identify(ctx, "", bytes.NewReader(archive.Bytes()))
+	checkErr(t, err, "identifying compressed archive")
+	if _, ok := format.(CompressedArchive); !ok {
+		t.Fatalf("expected a compressed archive, got %T", format)
+	}
+	extractionOnly := CompressedArchive{Extraction: Tar{}, Compression: Gz{}}
+	for _, tt := range []struct {
+		name     string
+		format   Format
+		filename string
+		stream   io.Reader
+		want     MatchResult
+	}{
+		{"seekable", format, "", bytes.NewReader(archive.Bytes()), MatchResult{ByStream: true}},
+		{"non-seekable", format, "", bytes.NewBuffer(archive.Bytes()), MatchResult{ByStream: true}},
+		{"stream-matches-both", format, "notes.gz", bytes.NewBuffer(archive.Bytes()), MatchResult{ByStream: true}},
+		{"name-matches-both", format, "notes.tar.gz", bytes.NewBuffer(plainGzip.Bytes()), MatchResult{ByName: true}},
+		{"extraction-only-tar", extractionOnly, "", bytes.NewBuffer(archive.Bytes()), MatchResult{ByStream: true}},
+		{"extraction-only-plain-text", extractionOnly, "", bytes.NewBuffer(plainGzip.Bytes()), MatchResult{}},
+		{"compression-alone", CompressedArchive{Compression: Gz{}}, "notes.gz", bytes.NewBuffer(plainGzip.Bytes()), MatchResult{ByName: true, ByStream: true}},
+		{"extraction-alone", CompressedArchive{Extraction: Tar{}}, "notes.tar", nil, MatchResult{ByName: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.format.Match(ctx, tt.filename, tt.stream)
+			checkErr(t, err, "matching compressed archive")
+			if got != tt.want {
+				t.Errorf("Match = %+v, want %+v", got, tt.want)
 			}
 		})
 	}
