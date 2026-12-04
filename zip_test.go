@@ -1,15 +1,19 @@
 package archives_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
 	"testing"
+	"testing/fstest"
 
 	"github.com/mholt/archives"
 )
@@ -279,5 +283,66 @@ func verifyIsDirectory(t *testing.T, baseDir, relativePath string) {
 	}
 	if !stat.IsDir() {
 		t.Errorf("expected %s to be a directory, got mode %s", relativePath, stat.Mode())
+	}
+}
+
+// TestZip_ArchiveExtractXz round-trips a zip written with ZipMethodXz. The xz
+// writer emits its stream header as soon as it is created, and archive/zip
+// creates the compressor before it writes the local file header, so the archive
+// used to start with the xz magic instead of the zip signature and could not be
+// read back.
+func TestZip_ArchiveExtractXz(t *testing.T) {
+	ctx := context.Background()
+	fsys := fstest.MapFS{
+		"hello.txt": {Data: []byte("hello, world")},
+		"empty.txt": {Data: []byte{}},
+	}
+
+	files := make([]archives.FileInfo, 0, len(fsys))
+	for name := range fsys {
+		info, err := fs.Stat(fsys, name)
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		files = append(files, archives.FileInfo{
+			FileInfo:      info,
+			NameInArchive: name,
+			Open:          func() (fs.File, error) { return fsys.Open(name) },
+		})
+	}
+
+	z := archives.Zip{Compression: archives.ZipMethodXz}
+	var buf bytes.Buffer
+	if err := z.Archive(ctx, &buf, files); err != nil {
+		t.Fatalf("archiving with ZipMethodXz: %v", err)
+	}
+
+	if !bytes.HasPrefix(buf.Bytes(), []byte("PK\x03\x04")) {
+		t.Fatalf("archive does not start with the zip signature: % x", buf.Bytes()[:4])
+	}
+
+	if _, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+		t.Fatalf("archive/zip cannot read the archive: %v", err)
+	}
+
+	got := map[string]string{}
+	err := z.Extract(ctx, bytes.NewReader(buf.Bytes()), func(ctx context.Context, file archives.FileInfo) error {
+		rc, err := file.Open()
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(rc)
+		got[file.NameInArchive] = string(data)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("extracting: %v", err)
+	}
+	if got["hello.txt"] != "hello, world" {
+		t.Errorf("hello.txt = %q, want %q", got["hello.txt"], "hello, world")
+	}
+	if got["empty.txt"] != "" {
+		t.Errorf("empty.txt = %q, want empty", got["empty.txt"])
 	}
 }

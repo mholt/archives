@@ -22,6 +22,39 @@ import (
 	"github.com/ulikunitz/xz"
 )
 
+// lazyWriteCloser defers creating the underlying writer until it is first
+// written to or closed.
+type lazyWriteCloser struct {
+	newWriter func() (io.WriteCloser, error)
+	w         io.WriteCloser
+}
+
+func (lw *lazyWriteCloser) Write(p []byte) (int, error) {
+	if err := lw.init(); err != nil {
+		return 0, err
+	}
+	return lw.w.Write(p)
+}
+
+func (lw *lazyWriteCloser) Close() error {
+	if err := lw.init(); err != nil {
+		return err
+	}
+	return lw.w.Close()
+}
+
+func (lw *lazyWriteCloser) init() error {
+	if lw.w != nil {
+		return nil
+	}
+	w, err := lw.newWriter()
+	if err != nil {
+		return err
+	}
+	lw.w = w
+	return nil
+}
+
 func init() {
 	RegisterFormat(Zip{})
 
@@ -33,7 +66,12 @@ func init() {
 		return zstd.NewWriter(out)
 	})
 	zip.RegisterCompressor(ZipMethodXz, func(out io.Writer) (io.WriteCloser, error) {
-		return xz.NewWriter(out)
+		// archive/zip calls this before it writes the local file header, and an
+		// xz writer emits its stream header as soon as it is created, so the
+		// writer has to be created on the first Write instead.
+		return &lazyWriteCloser{newWriter: func() (io.WriteCloser, error) {
+			return xz.NewWriter(out)
+		}}, nil
 	})
 
 	zip.RegisterDecompressor(ZipMethodBzip2, func(r io.Reader) io.ReadCloser {
