@@ -121,9 +121,9 @@ func setupTestDir(t *testing.T) *testDirectorySetup {
 	createFile(t, setup.file2Path, "content of file 2")
 	createDir(t, setup.subDir)
 	createFile(t, setup.file3Path, "content of file 3")
-	createSymlink(t, "file1.txt", setup.symlinkToFile)
-	createSymlink(t, "subdir", setup.symlinkToDir)
-	createSymlink(t, "../file2.txt", setup.relativeSymlink)
+	archives.CreateTestSymlink(t, "file1.txt", setup.symlinkToFile)
+	archives.CreateTestSymlink(t, "subdir", setup.symlinkToDir)
+	archives.CreateTestSymlink(t, "../file2.txt", setup.relativeSymlink)
 
 	setup.sources = map[string]string{
 		setup.file1Path:       "",
@@ -146,12 +146,6 @@ func createFile(t *testing.T, path, content string) {
 func createDir(t *testing.T, path string) {
 	if err := os.MkdirAll(path, 0755); err != nil {
 		t.Fatalf("failed to create directory %s: %v", path, err)
-	}
-}
-
-func createSymlink(t *testing.T, target, linkPath string) {
-	if err := os.Symlink(target, linkPath); err != nil {
-		t.Fatalf("failed to create symlink %s -> %s: %v", linkPath, target, err)
 	}
 }
 
