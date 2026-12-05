@@ -2,6 +2,7 @@ package archives
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -298,9 +300,7 @@ func TestFollowSymlink(t *testing.T) {
 
 		// Create symlink to the file
 		symlinkFile := filepath.Join(tmpDir, "link.txt")
-		if err := os.Symlink(targetFile, symlinkFile); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, targetFile, symlinkFile)
 
 		// Test followSymlink
 		finalPath, info, err := followSymlink(symlinkFile)
@@ -330,15 +330,11 @@ func TestFollowSymlink(t *testing.T) {
 
 		// Create first symlink pointing to the file
 		link1 := filepath.Join(tmpDir, "chain_link1.txt")
-		if err := os.Symlink(targetFile, link1); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, targetFile, link1)
 
 		// Create second symlink pointing to first symlink
 		link2 := filepath.Join(tmpDir, "chain_link2.txt")
-		if err := os.Symlink(link1, link2); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, link1, link2)
 
 		// Test followSymlink on the chain
 		finalPath, info, err := followSymlink(link2)
@@ -361,12 +357,8 @@ func TestFollowSymlink(t *testing.T) {
 		loop2 := filepath.Join(tmpDir, "loop2.txt")
 
 		// Create symlinks that point to each other
-		if err := os.Symlink(loop2, loop1); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(loop1, loop2); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, loop2, loop1)
+		CreateTestSymlink(t, loop1, loop2)
 
 		// Test followSymlink should detect the loop
 		_, _, err := followSymlink(loop1)
@@ -393,9 +385,7 @@ func TestFollowSymlink(t *testing.T) {
 
 		// Create symlink with relative path from tmpDir to subdir/target
 		symlinkFile := filepath.Join(subDir, "relative_link.txt")
-		if err := os.Symlink("../relative_target.txt", symlinkFile); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, "../relative_target.txt", symlinkFile)
 
 		// Test followSymlink
 		finalPath, info, err := followSymlink(symlinkFile)
@@ -421,9 +411,7 @@ func TestFollowSymlink(t *testing.T) {
 
 		// Create symlink with absolute path
 		symlinkFile := filepath.Join(tmpDir, "abs_link.txt")
-		if err := os.Symlink(targetFile, symlinkFile); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, targetFile, symlinkFile)
 
 		// Test followSymlink
 		finalPath, info, err := followSymlink(symlinkFile)
@@ -444,9 +432,7 @@ func TestFollowSymlink(t *testing.T) {
 		// Create symlink pointing to non-existent file
 		brokenLink := filepath.Join(tmpDir, "broken_link.txt")
 		nonExistentTarget := filepath.Join(tmpDir, "nonexistent.txt")
-		if err := os.Symlink(nonExistentTarget, brokenLink); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, nonExistentTarget, brokenLink)
 
 		// Test followSymlink should return error
 		_, _, err := followSymlink(brokenLink)
@@ -467,9 +453,7 @@ func TestFollowSymlink(t *testing.T) {
 
 		// Create symlink to directory
 		symlinkDir := filepath.Join(tmpDir, "link_dir")
-		if err := os.Symlink(targetDir, symlinkDir); err != nil {
-			t.Fatal(err)
-		}
+		CreateTestSymlink(t, targetDir, symlinkDir)
 
 		// Test followSymlink
 		finalPath, info, err := followSymlink(symlinkDir)
@@ -502,9 +486,7 @@ func TestFollowSymlink(t *testing.T) {
 		var links []string
 		for i := 0; i < 41; i++ {
 			linkName := filepath.Join(tmpDir, fmt.Sprintf("depth_link_%d.txt", i))
-			if err := os.Symlink(prevLink, linkName); err != nil {
-				t.Fatal(err)
-			}
+			CreateTestSymlink(t, prevLink, linkName)
 			links = append(links, linkName)
 			prevLink = linkName
 		}
@@ -541,9 +523,7 @@ func TestFilesFromDisk_SymlinkOutsideFileNamesMap(t *testing.T) {
 
 	symlinkDirName := "symlink_dir"
 	symlinkDir := filepath.Join(tmpDir, symlinkDirName)
-	if err := os.Symlink(testDir, symlinkDir); err != nil {
-		t.Fatal(err)
-	}
+	CreateTestSymlink(t, testDir, symlinkDir)
 
 	files, err := FilesFromDisk(context.Background(), &FromDiskOptions{
 		FollowSymlinks: true,
@@ -711,4 +691,16 @@ func TestFilesFromFS(t *testing.T) {
 			t.Fatal("expected a symlink to be found, but it was not")
 		}
 	})
+}
+
+// CreateTestSymlink creates a fixture link for both internal and external tests.
+func CreateTestSymlink(t *testing.T, target, linkPath string) {
+	t.Helper()
+	const privilegeNotHeld = syscall.Errno(1314) // ERROR_PRIVILEGE_NOT_HELD on Windows
+	if err := os.Symlink(target, linkPath); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, privilegeNotHeld) {
+			t.Skip("the Windows test process lacks permission to create symbolic links")
+		}
+		t.Fatal(err)
+	}
 }
