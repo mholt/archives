@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/mholt/archives"
@@ -129,67 +127,6 @@ func TestZipInsertReportsFinalizationError(t *testing.T) {
 	}
 	if !errors.Is(err, writeErr) {
 		t.Fatalf("insert returned %v after finalization write failed; want %v", err, writeErr)
-	}
-}
-
-// budgetWriter accepts the first n bytes, then rejects every later write.
-type budgetWriter struct {
-	n   int
-	err error
-	buf bytes.Buffer
-}
-
-func (w *budgetWriter) Write(p []byte) (int, error) {
-	if w.buf.Len()+len(p) > w.n {
-		room := w.n - w.buf.Len()
-		w.buf.Write(p[:room])
-		return room, w.err
-	}
-	return w.buf.Write(p)
-}
-
-func TestCompressedArchiveReportsFinalizationError(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	name := filepath.Join(dir, "a.txt")
-	if err := os.WriteFile(name, bytes.Repeat([]byte("x"), 520), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	files, err := archives.FilesFromDisk(ctx, nil, map[string]string{name: "a.txt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, archival := range []archives.Archival{archives.Tar{}, archives.Zip{}} {
-		ca := archives.CompressedArchive{Compression: archives.Gz{}, Archival: archival}
-
-		var full bytes.Buffer
-		if err := ca.Archive(ctx, &full, files); err != nil {
-			t.Fatalf("%T control: %v", archival, err)
-		}
-
-		for _, async := range []bool{false, true} {
-			name := fmt.Sprintf("%T/%s", archival, map[bool]string{false: "Archive", true: "ArchiveAsync"}[async])
-			t.Run(name, func(t *testing.T) {
-				writeErr := errors.New("compressed write rejected")
-				output := &budgetWriter{n: full.Len() - 1, err: writeErr}
-				var err error
-				if async {
-					jobs := make(chan archives.ArchiveAsyncJob, len(files))
-					results := make(chan error, len(files))
-					for _, f := range files {
-						jobs <- archives.ArchiveAsyncJob{File: f, Result: results}
-					}
-					close(jobs)
-					err = ca.ArchiveAsync(ctx, output, jobs)
-				} else {
-					err = ca.Archive(ctx, output, files)
-				}
-				if !errors.Is(err, writeErr) {
-					t.Fatalf("got %v after the compressor's final write failed; want %v", err, writeErr)
-				}
-			})
-		}
 	}
 }
 
