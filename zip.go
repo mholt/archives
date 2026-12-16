@@ -33,7 +33,15 @@ func init() {
 		return zstd.NewWriter(out)
 	})
 	zip.RegisterCompressor(ZipMethodXz, func(out io.Writer) (io.WriteCloser, error) {
-		return xz.NewWriter(out)
+		// xz.Writer writes its stream header as soon as it is created, and the zip
+		// writer creates a compressor before it writes the entry's local file
+		// header. The header then lands at the front of the archive, in front of the
+		// zip data, and every reader looks for the entry at the wrong offset: the
+		// archive cannot be read back by this package or by archive/zip. Creating
+		// the stream at the first write keeps the header inside the entry's data.
+		return &lazyWriteCloser{newWriter: func() (io.WriteCloser, error) {
+			return xz.NewWriter(out)
+		}}, nil
 	})
 
 	zip.RegisterDecompressor(ZipMethodBzip2, func(r io.Reader) io.ReadCloser {
@@ -368,6 +376,40 @@ func (z Zip) Insert(ctx context.Context, into io.ReadWriteSeeker, files []FileIn
 	}
 
 	return nil
+}
+
+// lazyWriteCloser defers creating its underlying writer until the first write, so
+// a format that emits a stream header on creation does not write that header
+// before the data it belongs to.
+type lazyWriteCloser struct {
+	newWriter func() (io.WriteCloser, error)
+	w         io.WriteCloser
+}
+
+func (l *lazyWriteCloser) Write(p []byte) (int, error) {
+	if l.w == nil {
+		w, err := l.newWriter()
+		if err != nil {
+			return 0, err
+		}
+		l.w = w
+	}
+
+	return l.w.Write(p)
+}
+
+func (l *lazyWriteCloser) Close() error {
+	if l.w == nil {
+		// An empty file still needs a stream, or the entry claims a compression
+		// method it has no data for.
+		w, err := l.newWriter()
+		if err != nil {
+			return err
+		}
+		l.w = w
+	}
+
+	return l.w.Close()
 }
 
 type seekReaderAt interface {
