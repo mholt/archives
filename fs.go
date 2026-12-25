@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -311,6 +312,9 @@ func (DirFS) checkName(name, op string) error {
 // This does have one negative edge case... a tar containing contents like
 // [x . ./x] will have a conflict on the file named "x" because "./x" will
 // also be accessed with the name of "x".
+//
+// An ArchiveFS must not be copied after first use. Once its exported fields
+// are configured, it is safe for concurrent use.
 type ArchiveFS struct {
 	// set one of these
 	Path   string            // path to the archive file on disk, or...
@@ -320,13 +324,28 @@ type ArchiveFS struct {
 	Prefix  string          // optional subdirectory in which to root the fs
 	Context context.Context // optional; mainly for cancellation
 
-	// amortizing cache speeds up walks (esp. ReadDir)
+	// amortizing cache speeds up walks (esp. ReadDir);
+	// index is immutable once published
+	indexMu sync.Mutex
+	index   atomic.Pointer[archiveIndex]
+}
+
+// archiveIndex holds an immutable snapshot of an archive's contents and
+// per-directory listings, built once on first ReadDir call.
+type archiveIndex struct {
 	contents map[string]fs.FileInfo
 	dirs     map[string][]fs.DirEntry
 }
 
+func (idx *archiveIndex) readDir(name string) ([]fs.DirEntry, error) {
+	if info, ok := idx.contents[name]; ok && !info.IsDir() {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: errors.New("not a directory")}
+	}
+	return slices.Clone(idx.dirs[name]), nil
+}
+
 // context always return a context, preferring f.Context if not nil.
-func (f ArchiveFS) context() context.Context {
+func (f *ArchiveFS) context() context.Context {
 	if f.Context != nil {
 		return f.Context
 	}
@@ -335,7 +354,7 @@ func (f ArchiveFS) context() context.Context {
 
 // Open opens the named file from within the archive. If name is "." then
 // the archive file itself will be opened as a directory file.
-func (f ArchiveFS) Open(name string) (fs.File, error) {
+func (f *ArchiveFS) Open(name string) (fs.File, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fmt.Errorf("%w: %s", fs.ErrInvalid, name)}
 	}
@@ -345,17 +364,16 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 
 	// if we've already indexed the archive, we can know quickly if the file doesn't exist,
 	// and we can also return directory files with their entries instantly
-	if f.contents != nil {
-		if info, found := f.contents[name]; found {
+	if idx := f.index.Load(); idx != nil {
+		if info, found := idx.contents[name]; found {
 			if info.IsDir() {
-				if entries, ok := f.dirs[name]; ok {
-					return &dirFile{info: info, entries: entries}, nil
+				if entries, ok := idx.dirs[name]; ok {
+					return &dirFile{info: info, entries: slices.Clone(entries)}, nil
 				}
 			}
-		} else {
-			if entries, found := f.dirs[name]; found {
-				return &dirFile{info: implicitDirInfo{implicitDirEntry{name}}, entries: entries}, nil
-			}
+		} else if entries, found := idx.dirs[name]; found {
+			return &dirFile{info: implicitDirInfo{implicitDirEntry{name}}, entries: slices.Clone(entries)}, nil
+		} else if name != "." {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: fmt.Errorf("open %s: %w", name, fs.ErrNotExist)}
 		}
 	}
@@ -513,7 +531,7 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 
 // Stat stats the named file from within the archive. If name is "." then
 // the archive file itself is statted and treated as a directory file.
-func (f ArchiveFS) Stat(name string) (fs.FileInfo, error) {
+func (f *ArchiveFS) Stat(name string) (fs.FileInfo, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fmt.Errorf("%s: %w", name, fs.ErrInvalid)}
 	}
@@ -534,11 +552,11 @@ func (f ArchiveFS) Stat(name string) (fs.FileInfo, error) {
 	name = path.Join(f.Prefix, name)
 
 	// if archive has already been indexed, simply use it
-	if f.contents != nil {
-		if info, ok := f.contents[name]; ok {
+	if idx := f.index.Load(); idx != nil {
+		if info, ok := idx.contents[name]; ok {
 			return info, nil
 		}
-		if _, ok := f.dirs[name]; ok {
+		if _, ok := idx.dirs[name]; ok {
 			// possible that the requested file is an implicit directory; pretend
 			// it exists, since they'll be able to open it and walk it too
 			return implicitDirInfo{implicitDirEntry: implicitDirEntry{name: name}}, nil
@@ -608,12 +626,19 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	// entire archive in order to ensure that we got all the entries for a
 	// directory -- so we can fast-track this lookup if we've done the
 	// traversal already
-	if len(f.dirs) > 0 {
-		return f.dirs[name], nil
+	if idx := f.index.Load(); idx != nil {
+		return idx.readDir(name)
 	}
 
-	f.contents = make(map[string]fs.FileInfo)
-	f.dirs = make(map[string][]fs.DirEntry)
+	f.indexMu.Lock()
+	defer f.indexMu.Unlock()
+
+	if idx := f.index.Load(); idx != nil {
+		return idx.readDir(name)
+	}
+
+	contents := make(map[string]fs.FileInfo)
+	dirs := make(map[string][]fs.DirEntry)
 
 	var archiveFile *os.File
 	var err error
@@ -646,20 +671,20 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		}
 
 		// index this file info for quick access (overwrite any implicit one that may have been created)
-		f.contents[file.NameInArchive] = file
+		contents[file.NameInArchive] = file
 
 		// amortize the DirEntry list per directory, and prefer the real entry's DirEntry over an implicit/fake
 		// one we may have created earlier; first try to find if it exists, and if so, replace the value;
 		// otherwise insert it in sorted position
 		dir := path.Dir(file.NameInArchive)
 		dirEntry := fs.FileInfoToDirEntry(file)
-		idx, found := slices.BinarySearchFunc(f.dirs[dir], dirEntry, func(a, b fs.DirEntry) int {
+		idx, found := slices.BinarySearchFunc(dirs[dir], dirEntry, func(a, b fs.DirEntry) int {
 			return strings.Compare(a.Name(), b.Name())
 		})
 		if found {
-			f.dirs[dir][idx] = dirEntry
+			dirs[dir][idx] = dirEntry
 		} else {
-			f.dirs[dir] = slices.Insert(f.dirs[dir], idx, dirEntry)
+			dirs[dir] = slices.Insert(dirs[dir], idx, dirEntry)
 		}
 
 		// this loop looks like an abomination, but it's really quite simple: we're
@@ -681,11 +706,11 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			// duplication; for example: given a/b/c and a/b/d, we need to avoid adding
 			// an entry for "b" twice within "a" -- hence we search for it first, and if
 			// it doesn't already exist, we insert it in sorted position
-			idx, found := slices.BinarySearchFunc(f.dirs[dir], dirInfo, func(a, b fs.DirEntry) int {
+			idx, found := slices.BinarySearchFunc(dirs[dir], dirInfo, func(a, b fs.DirEntry) int {
 				return strings.Compare(a.Name(), b.Name())
 			})
 			if !found {
-				f.dirs[dir] = slices.Insert(f.dirs[dir], idx, dirInfo)
+				dirs[dir] = slices.Insert(dirs[dir], idx, dirInfo)
 			}
 
 			// we also need to treat implicit directories as real ones for the sake of FS traversal,
@@ -694,8 +719,8 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			// a real one if we encounter it, but without filling in the implied directory tree,
 			// FS walks *after the first one* (the first one doesn't use the contents cache) will
 			// omit all implicit directories from their walk, missing many contents!
-			if _, ok := f.contents[dir]; !ok {
-				f.contents[dir] = dirInfo.(fs.FileInfo)
+			if _, ok := contents[dir]; !ok {
+				contents[dir] = dirInfo.(fs.FileInfo)
 			}
 		}
 
@@ -709,16 +734,16 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	err = f.Format.Extract(f.context(), inputStream, handler)
 	if err != nil {
-		// these being non-nil implies that we have indexed the archive,
-		// but if an error occurred, we likely only got part of the way
-		// through and our index is incomplete, and we'd have to re-walk
-		// the whole thing anyway; so reset these to nil to avoid bugs
-		f.dirs = nil
-		f.contents = nil
 		return nil, fmt.Errorf("extract: %w", err)
 	}
 
-	return f.dirs[name], nil
+	idx := &archiveIndex{
+		contents: contents,
+		dirs:     dirs,
+	}
+	f.index.Store(idx)
+
+	return idx.readDir(name)
 }
 
 // Sub returns an FS corresponding to the subtree rooted at dir.
@@ -738,9 +763,17 @@ func (f *ArchiveFS) Sub(dir string) (fs.FS, error) {
 	// the reason we don't append to the Path field directly
 	// is because the input might be a stream rather than a
 	// path on disk, and the Prefix field is applied on both
-	result := *f
-	result.Prefix = path.Join(f.Prefix, dir)
-	return &result, nil
+	result := &ArchiveFS{
+		Path:    f.Path,
+		Stream:  f.Stream,
+		Format:  f.Format,
+		Prefix:  path.Join(f.Prefix, dir),
+		Context: f.Context,
+	}
+	if idx := f.index.Load(); idx != nil {
+		result.index.Store(idx)
+	}
+	return result, nil
 }
 
 // DeepFS is a fs.FS that represents the real file system, but also has
