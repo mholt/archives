@@ -83,7 +83,7 @@ func FileSystem(ctx context.Context, filename string, stream ReaderAtSeeker) (fs
 	// our input is a Seeker, so we know the original input value gets returned
 	format, _, err := Identify(ctx, filepath.Base(filename), idStream)
 	if errors.Is(err, NoMatch) {
-		return FileFS{Path: filename}, nil // must be an ordinary file
+		return newFileFS(filename, stream, nil) // must be an ordinary file
 	}
 	if err != nil {
 		return nil, fmt.Errorf("identify format: %w", err)
@@ -110,7 +110,7 @@ func FileSystem(ctx context.Context, filename string, stream ReaderAtSeeker) (fs
 		return &ArchiveFS{Stream: sr, Format: fileFormat, Context: ctx}, nil
 
 	case Compression:
-		return FileFS{Path: filename, Compression: fileFormat}, nil
+		return newFileFS(filename, stream, fileFormat)
 	}
 
 	return nil, fmt.Errorf("unable to create file system rooted at %s due to unsupported file or folder type", filename)
@@ -124,20 +124,37 @@ type ReaderAtSeeker interface {
 	io.Seeker
 }
 
-// FileFS allows accessing a file on disk using a consistent file system interface.
-// The value should be the path to a regular file, not a directory. This file will
+// FileFS allows accessing a regular file on disk or in a stream using a consistent
+// file system interface. Path names the file; when Stream is set, Path is only a
+// name and is never opened on disk. This file will
 // be the only entry in the file system and will be at its root. It can be accessed
 // within the file system by the name of "." or the filename.
 //
 // If the file is compressed, set the Compression field so that reads from the
 // file will be transparently decompressed.
 type FileFS struct {
-	// The path to the file on disk.
+	// The path to the file on disk, or its name when Stream is set.
 	Path string
+
+	// Stream supplies the file contents instead of opening Path on disk.
+	Stream *io.SectionReader
 
 	// If file is compressed, setting this field will
 	// transparently decompress reads.
 	Compression Decompressor
+}
+
+// newFileFS retains the supplied stream; a filename hint must never become a disk path.
+func newFileFS(filename string, stream ReaderAtSeeker, compression Decompressor) (FileFS, error) {
+	f := FileFS{Path: filename, Compression: compression}
+	if stream != nil {
+		size, err := streamSizeBySeeking(stream)
+		if err != nil {
+			return FileFS{}, fmt.Errorf("seeking for size: %w", err)
+		}
+		f.Stream = io.NewSectionReader(stream, 0, size)
+	}
+	return f, nil
 }
 
 // Open opens the named file, which must be the file used to create the file system.
@@ -145,15 +162,26 @@ func (f FileFS) Open(name string) (fs.File, error) {
 	if err := f.checkName(name, "open"); err != nil {
 		return nil, err
 	}
-	file, err := os.Open(f.Path)
-	if err != nil {
-		return nil, err
+	var file fs.File
+	if f.Stream != nil {
+		// Each open has an independent cursor and does not own the caller's stream.
+		file = streamFile{
+			SectionReader: io.NewSectionReader(f.Stream, 0, f.Stream.Size()),
+			info:          streamFileInfo{name: filepath.Base(f.Path), size: f.Stream.Size()},
+		}
+	} else {
+		var err error
+		file, err = os.Open(f.Path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if f.Compression == nil {
 		return file, nil
 	}
 	r, err := f.Compression.OpenReader(file)
 	if err != nil {
+		file.Close()
 		return nil, err
 	}
 	return compressedFile{r, closeBoth{file, r}}, nil
@@ -163,6 +191,9 @@ func (f FileFS) Open(name string) (fs.File, error) {
 func (f FileFS) Stat(name string) (fs.FileInfo, error) {
 	if err := f.checkName(name, "stat"); err != nil {
 		return nil, err
+	}
+	if f.Stream != nil {
+		return streamFileInfo{name: filepath.Base(f.Path), size: f.Stream.Size()}, nil
 	}
 	return os.Stat(f.Path)
 }
@@ -195,6 +226,27 @@ func (f FileFS) checkName(name, op string) error {
 	}
 	return nil
 }
+
+// streamFile gives each open an independent reader without closing the source.
+type streamFile struct {
+	*io.SectionReader
+	info streamFileInfo
+}
+
+func (f streamFile) Stat() (fs.FileInfo, error) { return f.info, nil }
+func (streamFile) Close() error                 { return nil }
+
+type streamFileInfo struct {
+	name string
+	size int64
+}
+
+func (f streamFileInfo) Name() string     { return f.name }
+func (f streamFileInfo) Size() int64      { return f.size }
+func (streamFileInfo) Mode() fs.FileMode  { return 0444 }
+func (streamFileInfo) ModTime() time.Time { return time.Time{} }
+func (streamFileInfo) IsDir() bool        { return false }
+func (streamFileInfo) Sys() any           { return nil }
 
 // compressedFile is an fs.File that specially reads
 // from a decompression reader, and which closes both
