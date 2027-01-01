@@ -593,8 +593,15 @@ func (f ArchiveFS) Stat(name string) (fs.FileInfo, error) {
 	return result.FileInfo, nil
 }
 
+// maxIndexDepth is how many path components an archive entry may have to be indexed
+// by ArchiveFS. Each parent directory of an entry is indexed by its full path, so
+// the work for one entry grows with the square of its depth.
+const maxIndexDepth = 1024
+
 // ReadDir reads the named directory from within the archive. If name is "."
-// then the root of the archive content is listed.
+// then the root of the archive content is listed. Archives with an entry nested
+// deeper than 1024 directories are rejected with fs.ErrInvalid; use Extract() on the
+// format directly to read those.
 func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
@@ -614,6 +621,25 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	f.contents = make(map[string]fs.FileInfo)
 	f.dirs = make(map[string][]fs.DirEntry)
+
+	// Track positions while collecting entries, then sort once after extraction.
+	// Inserting each entry in sorted order makes reverse-ordered archives quadratic.
+	entryIndexes := make(map[string]map[string]int)
+	addDirEntry := func(dir string, entry fs.DirEntry, overwrite bool) {
+		indexes := entryIndexes[dir]
+		if indexes == nil {
+			indexes = make(map[string]int)
+			entryIndexes[dir] = indexes
+		}
+		if idx, found := indexes[entry.Name()]; found {
+			if overwrite {
+				f.dirs[dir][idx] = entry
+			}
+		} else {
+			indexes[entry.Name()] = len(f.dirs[dir])
+			f.dirs[dir] = append(f.dirs[dir], entry)
+		}
+	}
 
 	var archiveFile *os.File
 	var err error
@@ -645,22 +671,22 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			return &fs.PathError{Op: "readdir", Path: name, Err: errors.New("not a directory")}
 		}
 
+		if strings.Count(strings.TrimPrefix(file.NameInArchive, "/"), "/") >= maxIndexDepth {
+			return fmt.Errorf("archive entry is nested deeper than %d directories: %w", maxIndexDepth, fs.ErrInvalid)
+		}
+
+		// Keep the entry base name consistent with its cleaned path so that
+		// directory entries cannot point back to the current or parent directory.
+		if base := path.Base(file.NameInArchive); file.Name() != base {
+			file.FileInfo = dotFileInfo{file.FileInfo, base}
+		}
+
 		// index this file info for quick access (overwrite any implicit one that may have been created)
 		f.contents[file.NameInArchive] = file
 
-		// amortize the DirEntry list per directory, and prefer the real entry's DirEntry over an implicit/fake
-		// one we may have created earlier; first try to find if it exists, and if so, replace the value;
-		// otherwise insert it in sorted position
+		// Prefer the real entry over any implicit entry or earlier duplicate.
 		dir := path.Dir(file.NameInArchive)
-		dirEntry := fs.FileInfoToDirEntry(file)
-		idx, found := slices.BinarySearchFunc(f.dirs[dir], dirEntry, func(a, b fs.DirEntry) int {
-			return strings.Compare(a.Name(), b.Name())
-		})
-		if found {
-			f.dirs[dir][idx] = dirEntry
-		} else {
-			f.dirs[dir] = slices.Insert(f.dirs[dir], idx, dirEntry)
-		}
+		addDirEntry(dir, fs.FileInfoToDirEntry(file), true)
 
 		// this loop looks like an abomination, but it's really quite simple: we're
 		// just iterating the directories of the path up to the root; i.e. we lob off
@@ -679,14 +705,8 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			// we are "filling in" any directories that could potentially be only implicit,
 			// and since a nested directory can have more than 1 item, we need to prevent
 			// duplication; for example: given a/b/c and a/b/d, we need to avoid adding
-			// an entry for "b" twice within "a" -- hence we search for it first, and if
-			// it doesn't already exist, we insert it in sorted position
-			idx, found := slices.BinarySearchFunc(f.dirs[dir], dirInfo, func(a, b fs.DirEntry) int {
-				return strings.Compare(a.Name(), b.Name())
-			})
-			if !found {
-				f.dirs[dir] = slices.Insert(f.dirs[dir], idx, dirInfo)
-			}
+			// an entry for "b" twice within "a", or replacing an explicit entry.
+			addDirEntry(dir, dirInfo, false)
 
 			// we also need to treat implicit directories as real ones for the sake of FS traversal,
 			// so be sure to add to our amortization cache an implicit FileInfo for each parent dir
@@ -716,6 +736,12 @@ func (f *ArchiveFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		f.dirs = nil
 		f.contents = nil
 		return nil, fmt.Errorf("extract: %w", err)
+	}
+
+	for _, entries := range f.dirs {
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
 	}
 
 	return f.dirs[name], nil
