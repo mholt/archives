@@ -363,16 +363,17 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 	// if a filename is specified, open the archive file
 	var archiveFile *os.File
 	var err error
+	// we can only count on the user/caller closing the archive file and the
+	// decompressor if they successfully got the handle to an extracted file;
+	// in all other cases (errors, missing files, directories) we close them
+	var callerCloses bool
 	if f.Stream == nil {
 		archiveFile, err = os.Open(f.Path)
 		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			// close the archive file if extraction failed; we can only
-			// count on the user/caller closing it if they successfully
-			// got the handle to the extracted file
-			if err != nil {
+			if !callerCloses {
 				archiveFile.Close()
 			}
 		}()
@@ -398,13 +399,6 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		if archiveFile != nil {
-			// the archiveFile is closed at return only if there's an
-			// error; in this case, though, we can close it regardless
-			if err := archiveFile.Close(); err != nil {
-				return nil, err
-			}
-		}
 		return &dirFile{
 			info:    dirFileInfo{archiveInfo},
 			entries: entries,
@@ -425,6 +419,11 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 			return nil, err
 		}
 		inputStream = decompressor
+		defer func() {
+			if !callerCloses {
+				decompressor.Close()
+			}
+		}()
 	}
 
 	// prepare the handler that we'll need if we have to iterate the
@@ -507,6 +506,10 @@ func (f ArchiveFS) Open(name string) (fs.File, error) {
 	if fsFile == nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fmt.Errorf("open %s: %w", name, fs.ErrNotExist)}
 	}
+
+	// a directory listing is already complete, so it doesn't need the archive anymore
+	_, isDir := fsFile.(*dirFile)
+	callerCloses = !isDir
 
 	return fsFile, nil
 }
