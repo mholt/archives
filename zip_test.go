@@ -1,6 +1,8 @@
 package archives_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -13,6 +15,33 @@ import (
 
 	"github.com/mholt/archives"
 )
+
+func TestZip_MatchEmptyArchive(t *testing.T) {
+	var buf bytes.Buffer
+	if err := zip.NewWriter(&buf).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name  string
+		input []byte
+		want  bool
+	}{
+		{"empty archive", buf.Bytes(), true},
+		{"signature after four bytes", []byte("textPK\x05\x06"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := bytes.NewBuffer(tt.input)
+			match, err := (archives.Zip{}).Match(context.Background(), "", stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if match.ByStream != tt.want {
+				t.Errorf("ByStream = %v, want %v", match.ByStream, tt.want)
+			}
+		})
+	}
+}
 
 func TestZip_ExtractZipWithSymlinks(t *testing.T) {
 	zipFile, err := os.Open("testdata/symlinks.zip")
