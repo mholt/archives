@@ -90,12 +90,12 @@ func (z Zip) Match(_ context.Context, filename string, stream io.Reader) (MatchR
 		mr.ByName = true
 	}
 
-	// match file header
+	// Both ZIP signatures occupy the first four bytes of the stream.
+	buf, err := readAtMost(stream, len(zipHeaders[0]))
+	if err != nil {
+		return mr, err
+	}
 	for _, hdr := range zipHeaders {
-		buf, err := readAtMost(stream, len(hdr))
-		if err != nil {
-			return mr, err
-		}
 		if bytes.Equal(buf, hdr) {
 			mr.ByStream = true
 			break
